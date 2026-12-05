@@ -7,7 +7,10 @@
 //   rig    – rigging / mocap tool advisor
 #include <algorithm>
 #include <charconv>
+#include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -275,6 +278,7 @@ const std::map<std::string_view, Tool> kTools{
     {"mia", {"Make-It-Animatable", "Humanoid mesh (even 3DGS) to Mixamo skeleton in under a second, with finger weights. MIT; needs Blender/bpy.", "jasongzy/Make-It-Animatable"}},
     {"mocap", {"mixamo-llm-mocap", "Video to Mixamo animation with foot-locking. Code is MIT, but GVHMR/SMPL-X weights are non-commercial. Needs Blender 5.1+ and ~8GB CUDA VRAM.", "squall01337/mixamo-llm-mocap"}},
     {"freemocap", {"FreeMoCap", "2-3 cameras to markerless body/hand/face capture. AGPL-3.0: exported animation is fine in a game; a modified public service must be open-sourced.", "freemocap/freemocap"}},
+    {"assetfurnace", {"AssetFurnace / image-to-3dlab", "Local workstation: one image or sentence to a textured 3D model to auto-rigged animation; Unity Humanoid bone names. Apple Silicon, NVIDIA and AMD. Apache-2.0.", "Bingeljell/image-to-3dlab"}},
     {"inochi", {"Inochi2D / Inochi Creator", "Open-source 2D puppet rigging from layered PSDs with hair/skirt physics. BSD-2.", "Inochi2D/inochi-creator"}},
 };
 
@@ -285,13 +289,235 @@ int cmd_rig(const Args& a) {
     else if (q == "dragon" || q == "creature" || q == "animal") pick = {"unirig", "mesh2motion"};
     else if (q == "video") pick = {"mocap", "freemocap"};
     else if (q == "cameras") pick = {"freemocap"};
+    else if (q == "image") pick = {"assetfurnace", "mesh2motion"};
     else if (q == "2d" || q == "psd") pick = {"inochi"};
-    else return fail("usage: rig humanoid|dragon|video|cameras|2d");
+    else return fail("usage: rig humanoid|dragon|image|video|cameras|2d");
     for (auto k : pick) {
         const auto& t = kTools.at(k);
         std::cout << std::format("{}\n  {}\n  https://github.com/{}\n\n", t.name, t.blurb, t.repo);
     }
     std::cout << "Export the result as .glb, then run: sprite-bot glb <file.glb>\n";
+    return 0;
+}
+
+// ---------- environment probe (POSIX popen; Windows uses _popen) ----------
+#ifdef _WIN32
+#define SB_POPEN _popen
+#define SB_PCLOSE _pclose
+#define SB_NULL " 2>nul"
+#else
+#define SB_POPEN popen
+#define SB_PCLOSE pclose
+#define SB_NULL " 2>/dev/null"
+#endif
+
+std::string run_first_line(const std::string& cmd) {
+    std::string out;
+    if (FILE* p = SB_POPEN((cmd + SB_NULL).c_str(), "r")) {
+        char buf[512];
+        if (std::fgets(buf, sizeof buf, p)) out = buf;
+        SB_PCLOSE(p);
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+
+struct Env {
+    std::string python, blender, gpu;
+    int blender_major = 0, blender_minor = 0, vram_mb = 0;
+    bool git = false, cmake = false;
+};
+
+Env probe() {
+    Env e;
+    e.python = run_first_line("python3 --version");
+    if (e.python.empty()) e.python = run_first_line("python --version");
+    e.blender = run_first_line("blender --version");
+    (void)std::sscanf(e.blender.c_str(), "Blender %d.%d", &e.blender_major, &e.blender_minor);
+    const auto g = run_first_line("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits");
+    if (const auto c = g.rfind(','); c != std::string::npos) {
+        e.gpu = g.substr(0, c);
+        e.vram_mb = std::atoi(g.c_str() + c + 1);
+    }
+    e.git = !run_first_line("git --version").empty();
+    e.cmake = !run_first_line("cmake --version").empty();
+    return e;
+}
+
+// Requirements below are the ones stated in the tools' write-ups; always confirm in each README.
+std::pair<bool, std::string> readiness(std::string_view k, const Env& e) {
+    const bool py = !e.python.empty(), bl = e.blender_major > 0;
+    if (k == "mesh2motion") return {true, "runs in your browser, no install"};
+    if (k == "inochi") return {true, "standalone desktop app"};
+    if (k == "mia") return {bl, bl ? "Blender found" : "needs Blender (bpy scripts); not found"};
+    if (k == "mocap") {
+        const bool ok = (e.blender_major > 5 || (e.blender_major == 5 && e.blender_minor >= 1)) && e.vram_mb >= 8000;
+        return {ok, std::format("needs Blender 5.1+ and ~8GB CUDA VRAM; found Blender {}.{}, {} MB VRAM", e.blender_major, e.blender_minor, e.vram_mb)};
+    }
+    if (k == "freemocap") return {py, !py ? std::string("Python not found") : e.vram_mb ? std::string("NVIDIA GPU found") : std::string("no NVIDIA GPU found; CPU mode works but is slower")};
+    if (k == "unirig" || k == "assetfurnace") return {py, "check the README for exact Python/GPU requirements"};
+    return {false, "unknown tool"};
+}
+
+int cmd_doctor(const Args&) {
+    const Env e = probe();
+    auto line = [](std::string_view what, const std::string& v) { std::cout << std::format("  {:<8} {}\n", what, v.empty() ? "not found" : v); };
+    std::cout << "Environment\n";
+    line("python", e.python);
+    line("blender", e.blender);
+    line("gpu", e.gpu.empty() ? "" : std::format("{} ({} MB)", e.gpu, e.vram_mb));
+    line("git", e.git ? "yes" : "");
+    line("cmake", e.cmake ? "yes" : "");
+    std::cout << "\nTool readiness\n";
+    for (const auto& [k, t] : kTools) {
+        const auto [ok, why] = readiness(k, e);
+        std::cout << std::format("  [{}] {:<28} {}\n", ok ? "ok" : "!!", t.name, why);
+    }
+    return 0;
+}
+
+// ---------- verify: skeleton, Mixamo bone mapping, clips ----------
+int cmd_verify(const Args& a) {
+    if (a.pos.empty()) return fail("usage: verify <model.glb>");
+    std::ifstream f(a.pos[0], std::ios::binary);
+    if (!f) return fail("cannot open " + a.pos[0]);
+    const std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (b.size() < 20) return fail("not a valid .glb");
+    std::uint32_t magic = 0, jlen = 0, jtype = 0;
+    std::memcpy(&magic, &b[0], 4);
+    std::memcpy(&jlen, &b[12], 4);
+    std::memcpy(&jtype, &b[16], 4);
+    if (magic != 0x46546C67u || jtype != 0x4E4F534Au || 20 + static_cast<size_t>(jlen) > b.size()) return fail("not a valid .glb");
+    json j;
+    try {
+        j = json::parse(b.begin() + 20, b.begin() + 20 + static_cast<std::ptrdiff_t>(jlen));
+    } catch (const std::exception& e) {
+        return fail(std::string("bad JSON chunk: ") + e.what());
+    }
+
+    static constexpr std::array<std::string_view, 22> kRequired{
+        "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head", "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand", "RightShoulder",
+        "RightArm", "RightForeArm", "RightHand", "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase", "RightUpLeg", "RightLeg",
+        "RightFoot", "RightToeBase"};
+    std::set<std::string> have;
+    bool prefixed = false;
+    for (const auto& n : j.value("nodes", json::array())) {
+        std::string name = n.value("name", "");
+        if (name.starts_with("mixamorig")) {
+            prefixed = true;
+            name.erase(0, 9);
+            if (!name.empty() && (name[0] == ':' || name[0] == '_')) name.erase(0, 1);
+        }
+        have.insert(name);
+    }
+    const bool skinned = !j.value("skins", json::array()).empty();
+    std::vector<std::string_view> missing;
+    for (auto r : kRequired)
+        if (!have.contains(std::string(r))) missing.push_back(r);
+
+    std::cout << std::format("skeleton: {}\n", skinned ? "yes" : "NONE (static mesh)");
+    std::cout << std::format("bone names: {} ({} of {} Mixamo humanoid bones found)\n",
+                             prefixed ? "Mixamo-prefixed" : "no Mixamo prefix", kRequired.size() - missing.size(), kRequired.size());
+    if (!missing.empty() && skinned) {
+        std::cout << "  missing:";
+        for (auto m : missing) std::cout << ' ' << m;
+        std::cout << "\n  (fine for non-humanoids; for humanoids retarget or add a bone map)\n";
+    }
+
+    const auto acc = j.value("accessors", json::array());
+    const auto anims = j.value("animations", json::array());
+    bool clips_ok = !anims.empty();
+    std::cout << std::format("clips: {}\n", anims.size());
+    int idx = 0;
+    for (const auto& an : anims) {
+        double dur = 0;
+        size_t keys = 0;
+        for (const auto& s : an.value("samplers", json::array())) {
+            const int i = s.value("input", -1);
+            if (i < 0 || i >= static_cast<int>(acc.size())) continue;
+            keys = std::max<size_t>(keys, acc[i].value("count", 0));
+            if (acc[i].contains("max") && acc[i]["max"].is_array() && !acc[i]["max"].empty()) dur = std::max(dur, acc[i]["max"][0].get<double>());
+        }
+        std::map<std::string, int> paths;
+        for (const auto& c : an.value("channels", json::array()))
+            if (c.contains("target")) ++paths[c["target"].value("path", "?")];
+        std::string ps;
+        for (const auto& [p, n] : paths) ps += std::format(" {}={}", p, n);
+        const double fps = dur > 0 && keys > 1 ? (keys - 1) / dur : 0;
+        std::cout << std::format("  [{}] {}: {:.2f}s, {} keys (~{:.0f} fps),{}\n", idx++, an.value("name", "unnamed"), dur, keys, fps, ps);
+        if (dur <= 0) clips_ok = false;
+    }
+    std::cout << "foot-slide check: not implemented (needs forward kinematics across the clip); inspect in Blender or the viewer.\n";
+    const bool pass = skinned && clips_ok;
+    std::cout << (pass ? "RESULT: skeleton and clips look usable.\n" : "RESULT: attention needed (no skeleton, no clips, or zero-length clip).\n");
+    return skinned ? 0 : 2;
+}
+
+// ---------- bake: slice + atlas in one step ----------
+int cmd_bake(const Args& a) {
+    if (int r = cmd_slice(a)) return r;
+    Args at = a;
+    at.opt.erase("out");  // --out names the frames dir for slice, the JSON path for atlas
+    return cmd_atlas(at);
+}
+
+// ---------- plan: the whole process for one asset type ----------
+int cmd_plan(const Args& a) {
+    static const std::map<std::string, std::vector<std::string_view>> kPaths{
+        {"humanoid", {"mesh2motion", "mia"}}, {"dragon", {"unirig", "mesh2motion"}}, {"image", {"assetfurnace", "mesh2motion"}},
+        {"video", {"mocap", "freemocap"}},    {"cameras", {"freemocap"}},            {"2d", {"inochi"}}};
+    if (a.pos.empty() || !kPaths.contains(a.pos[0])) {
+        std::cout << "THE PROCESS: static character -> animated sprites\n"
+                     "  1. doctor   check Python / Blender / GPU VRAM\n"
+                     "  2. rig      UniRig (any shape) | Mesh2Motion (browser) | Make-It-Animatable (humanoid)\n"
+                     "  3. animate  CC0 library (Mesh2Motion) | video mocap (mixamo-llm-mocap) | cameras (FreeMoCap)\n"
+                     "  4. export   .glb with skeleton + clips\n"
+                     "  5. verify   sprite-bot verify model.glb (bones, clips, durations)\n"
+                     "  6. bake     render frames (Blender or the web viewer), then sprite-bot bake sheet.png --cols N --rows N\n"
+                     "  7. import   Godot 4 / Unity\n"
+                     "  2D art: Inochi2D replaces steps 2-5.\n\n"
+                     "usage: plan humanoid|dragon|image|video|cameras|2d [--engine godot|unity] [--emit pipeline.sh]\n";
+        return a.pos.empty() ? 0 : 1;
+    }
+    const auto& asset = a.pos[0];
+    const auto engine = a.str("engine", "godot");
+    if (engine != "godot" && engine != "unity") return fail("--engine must be godot or unity");
+    const Env env = probe();
+    const std::string engine_note = engine == "godot" ? "Godot 4: drop the .glb into the project, open it as a new inherited scene, and play the clips from its AnimationPlayer."
+                                                      : "Unity: import the file, set Rig > Animation Type to Humanoid, then open Configure Avatar and confirm the bone mapping.";
+
+    std::cout << std::format("PLAN for '{}' targeting {}\n\n", asset, engine);
+    int step = 1;
+    for (auto k : kPaths.at(asset)) {
+        const auto& t = kTools.at(k);
+        const auto [ok, why] = readiness(k, env);
+        std::cout << std::format("{}. [{}] {}: {}\n   {}\n   https://github.com/{}\n", step++, ok ? "ok" : "!!", t.name, why, t.blurb, t.repo);
+    }
+    std::cout << std::format("{}. Export a .glb (skeleton + clips), then: sprite-bot verify model.glb\n", step++);
+    std::cout << std::format("{}. Render frames, then: sprite-bot bake sheet.png --cols N --rows N --fps 12\n", step++);
+    std::cout << std::format("{}. {}\n", step, engine_note);
+
+    if (const auto out = a.str("emit"); !out.empty()) {
+        std::string sh = std::format("#!/usr/bin/env bash\n# Generated by: sprite-bot plan {} --engine {}\nset -euo pipefail\nmkdir -p third_party\n", asset, engine);
+        for (auto k : kPaths.at(asset)) {
+            const auto& t = kTools.at(k);
+            if (k == "mesh2motion") {
+                sh += "echo 'Open https://mesh2motion.org in your browser (no install).'\n";
+                continue;
+            }
+            const auto dir = std::string(t.repo.substr(t.repo.find('/') + 1));
+            sh += std::format("[ -d third_party/{0} ] || git clone --depth 1 https://github.com/{1}.git third_party/{0}\n", dir, t.repo);
+            sh += std::format("echo 'Install and run {}: https://github.com/{}#readme, then export a .glb.'\n", t.name, t.repo);
+        }
+        sh += R"SH(GLB="${1:?usage: pipeline.sh rigged.glb [sheet.png cols rows [fps]]}"
+sprite-bot verify "$GLB"
+if [ "$#" -ge 4 ]; then sprite-bot bake "$2" --cols "$3" --rows "$4" --fps "${5:-12}"; fi
+)SH";
+        sh += std::format("echo '{}'\n", engine_note);
+        std::ofstream(out) << sh;
+        fs::permissions(out, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add);
+        std::cout << "\nwrote " << out << "\n";
+    }
     return 0;
 }
 
@@ -302,7 +528,11 @@ int usage() {
                  "  atlas  <sheet.png> --cols N --rows N [--fps N] [--out file.json]\n"
                  "  glb    <model.glb>\n"
                  "  prompt --ship \"...\" [--palette \"...\"] [--sheet ortho|roll|both] [--angles 0,45,...] [--out file]\n"
-                 "  rig    humanoid|dragon|video|cameras|2d\n";
+                 "  rig    humanoid|dragon|image|video|cameras|2d\n"
+                 "  doctor                       check Python/Blender/GPU against each tool's stated needs\n"
+                 "  plan   [asset] [--engine godot|unity] [--emit pipeline.sh]   the whole process\n"
+                 "  verify <model.glb>           skeleton, Mixamo bone mapping, clip durations\n"
+                 "  bake   <sheet.png> --cols N --rows N [--fps N]   slice + atlas in one step\n";
     return 0;
 }
 
@@ -313,7 +543,7 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     const Args args = Args::parse(argc, argv);
     const std::map<std::string, std::function<int(const Args&)>> table{
-        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}};
+        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}, {"doctor", cmd_doctor}, {"plan", cmd_plan}, {"verify", cmd_verify}, {"bake", cmd_bake}};
     if (auto it = table.find(cmd); it != table.end()) return it->second(args);
     if (cmd == "help" || cmd == "--help") return usage();
     return fail("unknown command '" + cmd + "' (try: sprite-bot help)");
