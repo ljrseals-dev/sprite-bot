@@ -37,3 +37,18 @@ Tools covered: UniRig, AssetFurnace, Make-It-Animatable, Mesh2Motion, mixamo-llm
     sprite-bot weights [model.gguf]                      # verify GGUF header, or print how to get one
 Without a model, a built-in heuristic reads the brief (styles, sheet type, size, colors, actions) and prints its assumptions on stderr. With `--llm`, the character concept comes from a local GGUF model run through llama.cpp's `llama-cli`; weights are never bundled. `scripts/build_llama.sh` and `scripts/fetch_weights.sh` set it up; the default model names in the script need confirming on Hugging Face, and llama.cpp flags vary by version (override with `SPRITE_BOT_LLM_CMD`).
 The prompt asks for ORIGINAL characters in the chosen styles and tells the image model not to reproduce existing characters.
+
+## Concept art to animated character (Claude Code + Tripo + Blender)
+    sprite-bot plan concept --engine godot --emit pipeline.sh
+Stages: concept art -> Tripo SDK (3D model, needs a Tripo account) -> Blender MCP (cleanup, armature) -> animation retargeting add-on (Mixamo clips) -> .glb -> `verify` -> `bake`. `plan concept` prints a ready-to-paste Claude Code prompt. The three repo paths come from a social post and were not verified; the generated script reports a failed clone instead of stopping.
+
+## Character library
+    sprite-bot library list
+    sprite-bot library prompt storm-brawler --for-3d      # prompt tuned for image-to-3D (A-pose, flat light, separate views)
+    sprite-bot library add my-hero "armored duelist, gold and crimson, 64px" --style "16-bit arcade fighter:0.7,cel-shaded anime action:0.3" --image art/hero_front.png,art/hero_side.png
+`library/characters.json` holds 8 original seed characters; add your own and attach image paths. `prompt --for-3d` produces reference sheets suited to Tripo's multiview_to_model (front/left/back/right).
+
+## Verified against the repos' READMEs
+Tripo SDK (official, MIT; `pip install "tripo3d>=1.0.0,<2.0.0"`, key in `TRIPO_API_KEY`, v2 API shut down), MCP for Blender (`ahujasid/mcp-for-blender`, renamed from blender-mcp; GPL-3.0 from 2.4.0; `uvx mcp-for-blender setup`), Blender Animation Retargeting (zip add-on; has Correct Feet Position IK for foot sliding and baking options).
+
+    sprite-bot library gallery            # writes library/index.html: cards with images (relative paths), styles, palette, prompt command

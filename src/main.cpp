@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -252,6 +253,9 @@ const std::map<std::string_view, Tool> kTools{
     {"mocap", {"mixamo-llm-mocap", "Video to Mixamo animation with foot-locking. Code is MIT, but GVHMR/SMPL-X weights are non-commercial. Needs Blender 5.1+ and ~8GB CUDA VRAM.", "squall01337/mixamo-llm-mocap"}},
     {"freemocap", {"FreeMoCap", "2-3 cameras to markerless body/hand/face capture. AGPL-3.0: exported animation is fine in a game; a modified public service must be open-sourced.", "freemocap/freemocap"}},
     {"assetfurnace", {"AssetFurnace / image-to-3dlab", "Local workstation: one image or sentence to a textured 3D model to auto-rigged animation; Unity Humanoid bone names. Apple Silicon, NVIDIA and AMD. Apache-2.0.", "Bingeljell/image-to-3dlab"}},
+    {"tripo", {"Tripo Python SDK", "Official SDK (MIT): text, image and multi-view to 3D, rigging, one-shot auto rig + retarget. Install: pip install \"tripo3d>=1.0.0,<2.0.0\"; key in TRIPO_API_KEY. Needs a Tripo account; generations use credits. The v2 API is shut down, so use 1.x.", "Tripo-Developer/tripo-python-sdk"}},
+    {"blendermcp", {"MCP for Blender", "Formerly blender-mcp. Lets Claude drive Blender: run Python, multi-angle look(), Tripo/Meshy generation, Poly Haven assets. GPL-3.0 since 2.4.0. Setup: uvx mcp-for-blender setup. The addon socket is unauthenticated (keep it on localhost); telemetry content is opt-in.", "ahujasid/mcp-for-blender"}},
+    {"retarget", {"Blender Animation Retargeting", "Add-on that transfers animation between armatures: map bones, align the rest pose, optional IK Correct Feet Position for foot sliding, then bake. Install from the repo zip.", "Mwni/blender-animation-retargeting"}},
     {"inochi", {"Inochi2D / Inochi Creator", "Open-source 2D puppet rigging from layered PSDs with hair/skirt physics. BSD-2.", "Inochi2D/inochi-creator"}},
 };
 
@@ -263,8 +267,9 @@ int cmd_rig(const Args& a) {
     else if (q == "video") pick = {"mocap", "freemocap"};
     else if (q == "cameras") pick = {"freemocap"};
     else if (q == "image") pick = {"assetfurnace", "mesh2motion"};
+    else if (q == "concept") pick = {"tripo", "blendermcp", "retarget"};
     else if (q == "2d" || q == "psd") pick = {"inochi"};
-    else return fail("usage: rig humanoid|dragon|image|video|cameras|2d");
+    else return fail("usage: rig humanoid|dragon|image|concept|video|cameras|2d");
     for (auto k : pick) {
         const auto& t = kTools.at(k);
         std::cout << std::format("{}\n  {}\n  https://github.com/{}\n\n", t.name, t.blurb, t.repo);
@@ -328,6 +333,8 @@ std::pair<bool, std::string> readiness(std::string_view k, const Env& e) {
         return {ok, std::format("needs Blender 5.1+ and ~8GB CUDA VRAM; found Blender {}.{}, {} MB VRAM", e.blender_major, e.blender_minor, e.vram_mb)};
     }
     if (k == "freemocap") return {py, !py ? std::string("Python not found") : e.vram_mb ? std::string("NVIDIA GPU found") : std::string("no NVIDIA GPU found; CPU mode works but is slower")};
+    if (k == "tripo") return {py, "needs Python and a Tripo account/API key"};
+    if (k == "blendermcp" || k == "retarget") return {bl, bl ? "Blender found" : "needs Blender; not found"};
     if (k == "unirig" || k == "assetfurnace") return {py, "check the README for exact Python/GPU requirements"};
     return {false, "unknown tool"};
 }
@@ -437,7 +444,7 @@ int cmd_bake(const Args& a) {
 // ---------- plan: the whole process for one asset type ----------
 int cmd_plan(const Args& a) {
     static const std::map<std::string, std::vector<std::string_view>> kPaths{
-        {"humanoid", {"mesh2motion", "mia"}}, {"dragon", {"unirig", "mesh2motion"}}, {"image", {"assetfurnace", "mesh2motion"}},
+        {"humanoid", {"mesh2motion", "mia"}}, {"dragon", {"unirig", "mesh2motion"}}, {"image", {"assetfurnace", "mesh2motion"}}, {"concept", {"tripo", "blendermcp", "retarget"}},
         {"video", {"mocap", "freemocap"}},    {"cameras", {"freemocap"}},            {"2d", {"inochi"}}};
     if (a.pos.empty() || !kPaths.contains(a.pos[0])) {
         std::cout << "THE PROCESS: static character -> animated sprites\n"
@@ -449,7 +456,7 @@ int cmd_plan(const Args& a) {
                      "  6. bake     render frames (Blender or the web viewer), then sprite-bot bake sheet.png --cols N --rows N\n"
                      "  7. import   Godot 4 / Unity\n"
                      "  2D art: Inochi2D replaces steps 2-5.\n\n"
-                     "usage: plan humanoid|dragon|image|video|cameras|2d [--engine godot|unity] [--emit pipeline.sh]\n";
+                     "usage: plan humanoid|dragon|image|concept|video|cameras|2d [--engine godot|unity] [--emit pipeline.sh]\n";
         return a.pos.empty() ? 0 : 1;
     }
     const auto& asset = a.pos[0];
@@ -469,6 +476,18 @@ int cmd_plan(const Args& a) {
     std::cout << std::format("{}. Export a .glb (skeleton + clips), then: sprite-bot verify model.glb\n", step++);
     std::cout << std::format("{}. Render frames, then: sprite-bot bake sheet.png --cols N --rows N --fps 12\n", step++);
     std::cout << std::format("{}. {}\n", step, engine_note);
+    if (asset == "concept")
+        std::cout << R"PR(
+Paste into Claude Code:
+  I have character concept art at <path> (plus front/left/back/right views if I made them: see `sprite-bot prompt --for-3d`). Use the Tripo Python SDK
+  (tripo3d 1.x; the API key is in the TRIPO_API_KEY environment variable and must never be printed): multiview_to_model if I gave several views, otherwise
+  image_to_model. Ask me before spending credits. Download the result as GLB. In Blender through MCP, fix scale, orientation and origin and show me
+  look(angles) to check it. If there is no armature, use Tripo rigging or add a humanoid one. Import the Mixamo FBX I downloaded as the source armature,
+  then use the Mwni retargeting add-on: map the bones, set up the rest-pose alignment, turn on Correct Feet Position to reduce foot sliding, and bake
+  with Bake Mapped Bones Only. Export a .glb with the animation and run `sprite-bot verify` on it.
+Setup: pip install "tripo3d>=1.0.0,<2.0.0" ; claude mcp add blender uvx mcp-for-blender ; uvx mcp-for-blender install-addon ; install the retargeting add-on from its repo zip.
+Mixamo needs a free Adobe account (check its terms). Expect to hand-fix weights and deformation on complex characters.
+)PR";
 
     if (const auto out = a.str("emit"); !out.empty()) {
         std::string sh = std::format("#!/usr/bin/env bash\n# Generated by: sprite-bot plan {} --engine {}\nset -euo pipefail\nmkdir -p third_party\n", asset, engine);
@@ -479,7 +498,7 @@ int cmd_plan(const Args& a) {
                 continue;
             }
             const auto dir = std::string(t.repo.substr(t.repo.find('/') + 1));
-            sh += std::format("[ -d third_party/{0} ] || git clone --depth 1 https://github.com/{1}.git third_party/{0}\n", dir, t.repo);
+            sh += std::format("[ -d third_party/{0} ] || git clone --depth 1 https://github.com/{1}.git third_party/{0} || echo 'could not clone {1}; check the repo URL'\n", dir, t.repo);
             sh += std::format("echo 'Install and run {}: https://github.com/{}#readme, then export a .glb.'\n", t.name, t.repo);
         }
         sh += R"SH(GLB="${1:?usage: pipeline.sh rigged.glb [sheet.png cols rows [fps]]}"
@@ -661,7 +680,7 @@ std::string llm_expand(const std::string& model, const std::string& character) {
     return out;
 }
 
-std::string build_prompt(const Brief& b, const std::string& facing, const std::string& angles) {
+std::string build_prompt(const Brief& b, const std::string& facing, const std::string& angles, bool for3d = false) {
     const bool want_ortho = b.sheet == "turnaround" || b.sheet == "all";
     const bool want_anim = b.sheet == "animation" || b.sheet == "all";
     const bool want_roll = b.sheet == "roll-spin" || b.sheet == "all";
@@ -687,6 +706,13 @@ std::string build_prompt(const Brief& b, const std::string& facing, const std::s
     if (want_ortho) s += "- Turnaround: TOP | BOTTOM | FRONT / BACK | LEFT | RIGHT, orthographic.\n";
     if (want_anim) s += "- Animation: one labeled row per action.\n";
     if (want_roll) s += "- Roll/spin: angle labels under each frame.\n";
+    if (for3d)
+        s += "\n3D-CONVERSION REFERENCE (for image-to-3D tools)\n"
+             "- A-pose or T-pose, hands open, limbs clear of the torso.\n"
+             "- Flat, even lighting; no cast shadows, motion blur, glow or effects over the body.\n"
+             "- Plain neutral background; one character per image.\n"
+             "- Identical scale, proportions and pose in FRONT, LEFT, BACK and RIGHT; deliver them as four separate clean images if the generator allows.\n"
+             "- No props that hide the silhouette; keep weapons held away from the body.\n";
     s += std::format("Minimal text, no watermarks, one polished sheet per request.\n\nQUALITY GATE\n{}\n", kQualityGate);
     return s;
 }
@@ -715,6 +741,7 @@ int cmd_prompt(const Args& a) {
         if (v != "turnaround" && v != "animation" && v != "roll-spin" && v != "all") return fail("--sheet must be turnaround, animation, roll-spin or all");
         b.sheet = v;
     }
+    if (a.opt.contains("for-3d") && a.str("sheet").empty()) b.sheet = "turnaround";
     if (a.num("size", 0)) b.size = a.num("size", 64);
     if (const auto v = a.str("actions"); !v.empty()) b.actions = split(v, ',');
 
@@ -732,7 +759,7 @@ int cmd_prompt(const Args& a) {
     std::string angles;
     for (const auto& s : split(a.str("angles", "0,45,90,135,180,225,270,315"), ',')) angles += (angles.empty() ? "" : ", ") + s;
     const auto facing = a.str("facing", "right");
-    const auto text = build_prompt(b, facing, angles);
+    const auto text = build_prompt(b, facing, angles, a.opt.contains("for-3d"));
 
     std::cerr << "assumptions: " << (b.style_defaulted ? "style defaulted to 16-bit arcade fighter; " : "") << "size " << b.size << " px, sheet " << b.sheet
               << ", palette " << b.palette << ", character text via " << how << "\n";
@@ -743,6 +770,136 @@ int cmd_prompt(const Args& a) {
         std::cout << text;
     }
     return 0;
+}
+
+// ---------- character library (library/characters.json) ----------
+Brief brief_from_entry(const ojson& e) {
+    Brief b;
+    for (const auto& st : e.value("styles", ojson::array()))
+        if (auto i = find_style(st.value("name", ""))) b.styles.push_back({*i, st.value("weight", 1.0)});
+    if (b.styles.empty()) b.styles = {{0, 1.0}};
+    b.character = e.value("character", "");
+    b.palette = e.value("palette", "art director's choice");
+    b.sheet = e.value("sheet", "all");
+    b.size = e.value("size", 64);
+    for (const auto& act : kActs) b.actions.emplace_back(act.name);
+    return b;
+}
+
+int cmd_library(const Args& a) {
+    const fs::path lib = a.str("lib", "library/characters.json");
+    const std::string sub = a.pos.empty() ? "list" : a.pos[0];
+    ojson db = ojson::array();
+    if (fs::exists(lib)) {
+        std::ifstream f(lib);
+        try {
+            db = ojson::parse(f);
+        } catch (const std::exception&) {
+            return fail("bad JSON in " + lib.string());
+        }
+    } else if (sub != "add") {
+        return fail("no library at " + lib.string() + " (run from the repo root or pass --lib)");
+    }
+    auto find = [&](const std::string& id) -> ojson* {
+        for (auto& e : db)
+            if (e.value("id", "") == id) return &e;
+        return nullptr;
+    };
+    const std::string angles = a.str("angles", "0, 45, 90, 135, 180, 225, 270, 315");
+    if (sub == "list") {
+        for (const auto& e : db) {
+            std::string st;
+            for (const auto& x : e.value("styles", ojson::array())) st += (st.empty() ? "" : " + ") + x.value("name", "") + std::format(" {:.0f}%", x.value("weight", 1.0) * 100);
+            std::cout << std::format("{:<18} {} | {}\n", e.value("id", ""), e.value("archetype", ""), st);
+        }
+        std::cout << std::format("\n{} characters in {}\n", db.size(), lib.string());
+        return 0;
+    }
+    if ((sub == "show" || sub == "prompt") && a.pos.size() > 1) {
+        const auto* e = find(a.pos[1]);
+        if (!e) return fail("no character '" + a.pos[1] + "' (try: library list)");
+        if (sub == "show") {
+            std::cout << e->dump(2) << '\n';
+            return 0;
+        }
+        std::cout << build_prompt(brief_from_entry(*e), a.str("facing", "right"), angles, a.opt.contains("for-3d"));
+        return 0;
+    }
+    if (sub == "add" && a.pos.size() > 1) {
+        const auto id = a.pos[1];
+        if (find(id)) return fail("'" + id + "' already exists");
+        std::string text = a.str("brief");
+        for (size_t i = 2; i < a.pos.size(); ++i) text += (text.empty() ? "" : " ") + a.pos[i];
+        if (text.empty()) return fail("usage: library add <id> \"free-text brief\" [--style ..] [--palette ..] [--image a.png,b.png] [--notes ..]");
+        Brief b = heuristics(text);
+        if (const auto s = a.str("style"); !s.empty()) {
+            std::string err;
+            auto st = parse_styles(s, err);
+            if (!err.empty()) return fail(err);
+            b.styles = st;
+        }
+        if (const auto v = a.str("palette"); !v.empty()) b.palette = v;
+        ojson e;
+        e["id"] = id;
+        e["name"] = a.str("name", id);
+        e["archetype"] = a.str("archetype", "");
+        e["styles"] = ojson::array();
+        for (const auto& p : b.styles) e["styles"].push_back({{"name", std::string(kStyles[p.idx].name)}, {"weight", std::round(p.w * 100) / 100}});
+        e["palette"] = b.palette;
+        e["size"] = b.size;
+        e["sheet"] = b.sheet;
+        e["character"] = b.character;
+        e["images"] = split(a.str("image"), ',');
+        e["notes"] = a.str("notes", "");
+        db.push_back(e);
+        fs::create_directories(lib.parent_path());
+        std::ofstream(lib) << db.dump(2) << '\n';
+        std::cout << std::format("added '{}' to {} ({} characters)\n", id, lib.string(), db.size());
+        return 0;
+    }
+    if (sub == "gallery") {
+        const fs::path out = a.str("out", (lib.parent_path() / "index.html").string());
+        const fs::path dir = out.has_parent_path() ? out.parent_path() : fs::path(".");
+        auto esc = [](const std::string& t) {
+            std::string r;
+            for (char c : t) switch (c) {
+                    case '&': r += "&amp;"; break;
+                    case '<': r += "&lt;"; break;
+                    case '>': r += "&gt;"; break;
+                    case '"': r += "&quot;"; break;
+                    default: r += c;
+                }
+            return r;
+        };
+        std::string h =
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Character library</title>"
+            "<style>:root{color-scheme:light dark}body{font:15px/1.45 system-ui,sans-serif;margin:0 auto;padding:16px;max-width:1100px}"
+            ".g{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}.c{border:1px solid #8884;border-radius:12px;padding:12px}"
+            ".c h2{margin:.1em 0;font-size:1.05em}.m{opacity:.7;font-size:13px}.im{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:8px 0}"
+            ".im img{width:100%;image-rendering:pixelated;border-radius:8px;background:#8882}code{font-size:12px;word-break:break-all}</style>"
+            "<h1>Character library</h1><div class=\"g\">";
+        for (const auto& e : db) {
+            std::string st;
+            for (const auto& x : e.value("styles", ojson::array())) st += (st.empty() ? "" : " + ") + x.value("name", "") + std::format(" {:.0f}%", x.value("weight", 1.0) * 100);
+            h += "<div class=\"c\"><h2>" + esc(e.value("name", e.value("id", ""))) + "</h2><div class=\"m\">" + esc(e.value("archetype", "")) + " | " + esc(st) + "</div>";
+            std::string imgs;
+            for (const auto& im : e.value("images", ojson::array())) {
+                std::error_code ec;
+                const auto rel = fs::relative(fs::absolute(im.get<std::string>()), fs::absolute(dir), ec);
+                imgs += "<img loading=\"lazy\" alt=\"\" src=\"" + esc((ec ? fs::path(im.get<std::string>()) : rel).generic_string()) + "\">";
+            }
+            if (!imgs.empty()) h += "<div class=\"im\">" + imgs + "</div>";
+            h += "<p>" + esc(e.value("character", "")) + "</p><div class=\"m\">palette: " + esc(e.value("palette", "")) + " | " + std::to_string(e.value("size", 64)) + " px | sheet: " + esc(e.value("sheet", "")) + "</div>";
+            if (!e.value("notes", "").empty()) h += "<div class=\"m\">" + esc(e.value("notes", "")) + "</div>";
+            h += "<code>sprite-bot library prompt " + esc(e.value("id", "")) + "</code></div>";
+        }
+        h += "</div></html>\n";
+        if (out.has_parent_path()) fs::create_directories(out.parent_path());
+        std::ofstream(out) << h;
+        std::cout << std::format("wrote {} ({} characters)\n", out.string(), db.size());
+        return 0;
+    }
+    return fail("usage: library list | gallery | show <id> | prompt <id> [--for-3d] | add <id> \"brief\" [--image a.png,b.png]  [--lib file]");
 }
 
 int cmd_styles(const Args&) {
@@ -790,9 +947,10 @@ int usage() {
                  "  atlas  <sheet.png> --cols N --rows N [--fps N] [--out file.json]\n"
                  "  glb    <model.glb>\n"
                  "  prompt \"free-text brief\" [--style \"name:0.7,name:0.3\"] [--sheet ...] [--size N] [--llm] [--out file]   style-blended master prompt\n"
+                 "  library list|gallery|show|prompt|add   your character library (library/characters.json); add --for-3d to prompt\n"
                  "  styles                       list the 10 styles (blend them with weights)\n"
                  "  weights [model.gguf]         verify offline model weights / how to get them\n"
-                 "  rig    humanoid|dragon|image|video|cameras|2d\n"
+                 "  rig    humanoid|dragon|image|concept|video|cameras|2d\n"
                  "  doctor                       check Python/Blender/GPU against each tool's stated needs\n"
                  "  plan   [asset] [--engine godot|unity] [--emit pipeline.sh]   the whole process\n"
                  "  verify <model.glb>           skeleton, Mixamo bone mapping, clip durations\n"
@@ -807,7 +965,7 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     const Args args = Args::parse(argc, argv);
     const std::map<std::string, std::function<int(const Args&)>> table{
-        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}, {"styles", cmd_styles}, {"weights", cmd_weights}, {"doctor", cmd_doctor}, {"plan", cmd_plan}, {"verify", cmd_verify}, {"bake", cmd_bake}};
+        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}, {"styles", cmd_styles}, {"library", cmd_library}, {"weights", cmd_weights}, {"doctor", cmd_doctor}, {"plan", cmd_plan}, {"verify", cmd_verify}, {"bake", cmd_bake}};
     if (auto it = table.find(cmd); it != table.end()) return it->second(args);
     if (cmd == "help" || cmd == "--help") return usage();
     return fail("unknown command '" + cmd + "' (try: sprite-bot help)");
