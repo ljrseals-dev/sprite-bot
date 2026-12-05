@@ -6,6 +6,7 @@
 //   prompt – build an image-generation prompt from the master prompt + a ship brief
 //   rig    – rigging / mocap tool advisor
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <array>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -237,35 +239,6 @@ std::vector<std::string> split(const std::string& s, char d) {
     for (std::string t; std::getline(ss, t, d);)
         if (!t.empty()) out.push_back(t);
     return out;
-}
-
-int cmd_prompt(const Args& a) {
-    const auto ship = a.str("ship");
-    if (ship.empty())
-        return fail("usage: prompt --ship \"description\" [--palette \"colors\"] [--sheet ortho|roll|both] [--angles 0,45,90,...] [--out file.txt]");
-    const auto sheet = a.str("sheet", "both");
-    if (sheet != "ortho" && sheet != "roll" && sheet != "both") return fail("--sheet must be ortho, roll or both");
-
-    std::string p(kMasterPrompt);
-    p += "\n\nSHIP BRIEF (apply exactly; do not invent a different design):\n";
-    p += std::format("- Design: {}\n", ship);
-    p += std::format("- Palette and markings: {}\n", a.str("palette", "as described in the design"));
-    p += "- Nose direction, scale and camera are identical in every view and pose.\n";
-    if (sheet == "ortho") p += "- Deliver ONLY the Orthographic Multi-View Sheet.\n";
-    else if (sheet == "roll") p += "- Deliver ONLY the Roll & Spin Sprite Sheet.\n";
-    else p += "- Deliver the Orthographic Multi-View Sheet first, then the Roll & Spin Sprite Sheet.\n";
-    if (sheet != "ortho") {
-        std::string angles;
-        for (const auto& s : split(a.str("angles", "0,45,90,135,180,225,270,315"), ',')) angles += (angles.empty() ? "" : ", ") + s + "°";
-        p += std::format("- Roll angles: {}\n", angles);
-    }
-    if (const auto out = a.str("out"); !out.empty()) {
-        std::ofstream(out) << p << '\n';
-        std::cout << "wrote " << out << '\n';
-    } else {
-        std::cout << p << '\n';
-    }
-    return 0;
 }
 
 // ---------- rig advisor ----------
@@ -521,13 +494,304 @@ if [ "$#" -ge 4 ]; then sprite-bot bake "$2" --cols "$3" --rows "$4" --fps "${5:
     return 0;
 }
 
+// ---------- prompt builder: style weights, offline heuristics, optional local LLM ----------
+std::string lc(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+std::string trim(std::string s) {
+    const auto b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+}
+std::string norm(std::string s) {  // lowercase, punctuation to spaces (keeps '-'), padded for whole-word search
+    for (auto& c : s) c = (std::isalnum(static_cast<unsigned char>(c)) || c == '-') ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : ' ';
+    return " " + s + " ";
+}
+void replace_all(std::string& s, const std::string& from, const std::string& to) {
+    for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+}
+std::string run_all(const std::string& cmd) {
+    std::string out;
+    if (FILE* p = SB_POPEN((cmd + SB_NULL).c_str(), "r")) {
+        char buf[512];
+        while (std::fgets(buf, sizeof buf, p)) out += buf;
+        SB_PCLOSE(p);
+    }
+    return out;
+}
+
+struct Pick {
+    size_t idx;
+    double w;
+};
+struct Act {
+    std::string_view name, frames;
+};
+constexpr std::array<Act, 7> kActs{{{"idle", "4-8"}, {"walk", "6-8"}, {"run", "8"}, {"jump", "4-6"}, {"attack", "5-8 (windup, strike, recovery)"}, {"hit", "2-3"}, {"death", "6-10"}}};
+
+struct Brief {
+    std::vector<Pick> styles;
+    std::string character, palette = "art director's choice", sheet = "all";
+    int size = 64;
+    std::vector<std::string> actions;
+    bool style_defaulted = false;
+};
+
+std::optional<size_t> find_style(const std::string& q) {
+    const auto t = lc(trim(q));
+    if (t.empty()) return std::nullopt;
+    if (std::isdigit(static_cast<unsigned char>(t[0]))) {
+        const int n = std::atoi(t.c_str());
+        if (n >= 1 && n <= static_cast<int>(kStyles.size())) return static_cast<size_t>(n - 1);
+    }
+    for (size_t i = 0; i < kStyles.size(); ++i) {
+        const auto name = lc(std::string(kStyles[i].name));
+        if (name.find(t) != std::string::npos) return i;
+        for (auto al : kStyles[i].aliases)
+            if (!al.empty() && lc(std::string(al)) == t) return i;
+    }
+    return std::nullopt;
+}
+
+// "16-bit arcade fighter:0.7, cel-shaded anime action:0.3"  or  "2+5"  (unweighted = equal share)
+std::vector<Pick> parse_styles(std::string spec, std::string& err) {
+    std::ranges::replace(spec, '+', ',');
+    std::vector<Pick> out;
+    for (const auto& part : split(spec, ',')) {
+        std::string name = part;
+        double w = 1.0;
+        if (const auto c = part.rfind(':'); c != std::string::npos) {
+            name = part.substr(0, c);
+            w = std::atof(part.c_str() + c + 1);
+        }
+        const auto idx = find_style(name);
+        if (!idx) {
+            err = "unknown style '" + trim(name) + "' (see: sprite-bot styles)";
+            return {};
+        }
+        if (w <= 0) w = 1.0;
+        out.push_back({*idx, w});
+    }
+    std::ranges::sort(out, [](const Pick& a, const Pick& b) { return a.w > b.w; });
+    if (out.size() > 3) out.resize(3);
+    double sum = 0;
+    for (const auto& p : out) sum += p.w;
+    for (auto& p : out) p.w /= sum;
+    return out;
+}
+
+// Offline heuristics: no model needed.
+Brief heuristics(const std::string& text) {
+    Brief b;
+    const auto t = norm(text);
+    auto has = [&](std::string_view w) {
+        const auto s = std::string(w);
+        return t.find(" " + s + " ") != std::string::npos || t.find(" " + s + "s ") != std::string::npos;
+    };
+    std::vector<std::pair<int, size_t>> sc;
+    for (size_t i = 0; i < kStyles.size(); ++i) {
+        int h = 0;
+        for (auto al : kStyles[i].aliases)
+            if (!al.empty() && has(al)) ++h;
+        if (has(lc(std::string(kStyles[i].name)))) h += 2;
+        if (h) sc.push_back({h, i});
+    }
+    std::ranges::sort(sc, std::greater<>{});
+    if (sc.size() > 2) sc.resize(2);
+    if (sc.empty()) {
+        b.styles = {{0, 1.0}};
+        b.style_defaulted = true;
+    } else {
+        double sum = 0;
+        for (auto& [h, i] : sc) sum += h;
+        for (auto& [h, i] : sc) b.styles.push_back({i, h / sum});
+    }
+
+    const bool roll = has("roll") || has("spin") || has("yaw"), ortho = has("turnaround") || has("orthographic") || has("ortho") || has("views"),
+               anim = has("animation") || has("animated") || has("idle") || has("walk") || has("run") || has("jump") || has("attack");
+    if (roll + ortho + anim == 1) b.sheet = roll ? "roll-spin" : ortho ? "turnaround" : "animation";
+
+    const bool pixelish = kStyles[b.styles[0].idx].pixel;
+    b.size = b.styles[0].idx == 1 ? 32 : pixelish ? 64 : 128;
+    const std::regex px(R"((\d{2,3})\s*-?px)", std::regex::icase);
+    if (std::smatch m; std::regex_search(text, m, px)) {
+        int best = 64, bd = 1 << 30;
+        for (int c : {32, 64, 128, 256})
+            if (std::abs(c - std::stoi(m[1])) < bd) bd = std::abs(c - std::stoi(m[1])), best = c;
+        b.size = best;
+    }
+
+    static const std::vector<std::string_view> kColors{"black", "white", "red", "orange", "yellow", "green", "cyan", "teal", "blue", "navy", "purple", "violet",
+                                                       "magenta", "pink", "gold", "silver", "brown", "crimson", "charcoal", "grey", "gray"};
+    std::vector<std::pair<size_t, std::string_view>> found;
+    for (auto c : kColors)
+        if (const auto p = t.find(" " + std::string(c) + " "); p != std::string::npos) found.push_back({p, c});
+    std::ranges::sort(found);
+    if (!found.empty()) {
+        b.palette.clear();
+        for (const auto& [p, c] : found) b.palette += (b.palette.empty() ? "" : ", ") + std::string(c);
+    }
+
+    for (const auto& act : kActs)
+        if (has(act.name)) b.actions.emplace_back(act.name);
+    if (b.actions.empty())
+        for (const auto& act : kActs) b.actions.emplace_back(act.name);
+    b.character = trim(text);
+    return b;
+}
+
+// Optional: ask a local GGUF model (via llama.cpp's CLI) for one original character concept.
+// Override the command with SPRITE_BOT_LLM_CMD using {model} and {prompt_file}; flags differ between llama.cpp versions.
+std::string llm_expand(const std::string& model, const std::string& character) {
+    const char* tmpl = std::getenv("SPRITE_BOT_LLM_CMD");
+    std::string cmd = tmpl ? tmpl : R"(llama-cli -m "{model}" -f "{prompt_file}" -n 160 --temp 0.3 --no-display-prompt -no-cnv)";
+    const auto pf = fs::temp_directory_path() / "sprite_bot_llm_prompt.txt";
+    {
+        std::ofstream f(pf);
+        f << "Write ONE original game character concept in under 60 words for a sprite artist. Include the role, one signature silhouette shape, "
+             "three dominant colors plus one accent, and a pose. Do not name any existing character, franchise or brand.\nBrief: "
+          << character << "\nConcept:";
+    }
+    replace_all(cmd, "{model}", model);
+    replace_all(cmd, "{prompt_file}", pf.string());
+    auto out = trim(run_all(cmd));
+    if (const auto p = out.find("\n\n"); p != std::string::npos) out.resize(p);
+    if (out.size() > 500) out.resize(500);
+    return out;
+}
+
+std::string build_prompt(const Brief& b, const std::string& facing, const std::string& angles) {
+    const bool want_ortho = b.sheet == "turnaround" || b.sheet == "all";
+    const bool want_anim = b.sheet == "animation" || b.sheet == "all";
+    const bool want_roll = b.sheet == "roll-spin" || b.sheet == "all";
+    bool any_pixel = false, any_painted = false;
+    for (const auto& p : b.styles) (kStyles[p.idx].pixel ? any_pixel : any_painted) = true;
+
+    std::string s = std::format("ROLE\n{}\n\nBRIEF\n- Character (original): {}\n- Palette: {}\n- Sheet: {}\n- Sprite height: {} px\n- Facing: {}\n\n",
+                                kRole, b.character, b.palette, b.sheet, b.size, facing);
+    s += std::format("ORIGINALITY RULE\n{}\n\nSTYLE BLEND (the dominant style governs line weight, palette size and shading; others add accents)\n", kOriginality);
+    for (const auto& p : b.styles) s += std::format("- {:.0f}% {}: {}\n", p.w * 100, kStyles[p.idx].name, kStyles[p.idx].desc);
+    s += std::format("\nICONIC DESIGN RULES\n{}\n\nTECHNIQUE\n", kIconic);
+    if (any_pixel) s += std::string(kTechPixel) + "\n";
+    if (any_painted) s += std::string(kTechPainted) + "\n";
+    s += "\nANIMATION\n- Anticipation, action, follow-through, held key poses, seamless loops.\n";
+    if (want_anim) {
+        s += "- Frame guide:";
+        for (const auto& act : kActs)
+            if (std::ranges::find(b.actions, std::string(act.name)) != b.actions.end()) s += std::format(" {} {};", act.name, act.frames);
+        s += "\n";
+    }
+    if (want_roll) s += std::format("- Ships and flyers: a TRUE roll about the nose axis (not a 2D rotation) at {} degrees, plus yaw steps.\n", angles);
+    s += std::format("\nCONSISTENCY LOCK\n{}\n\nLAYOUT\n", kConsistency);
+    if (want_ortho) s += "- Turnaround: TOP | BOTTOM | FRONT / BACK | LEFT | RIGHT, orthographic.\n";
+    if (want_anim) s += "- Animation: one labeled row per action.\n";
+    if (want_roll) s += "- Roll/spin: angle labels under each frame.\n";
+    s += std::format("Minimal text, no watermarks, one polished sheet per request.\n\nQUALITY GATE\n{}\n", kQualityGate);
+    return s;
+}
+
+int cmd_prompt(const Args& a) {
+    std::string brief = a.str("brief");
+    if (brief.empty())
+        for (const auto& p : a.pos) brief += (brief.empty() ? "" : " ") + p;
+    std::string character = a.str("character", a.str("ship"));
+    if (brief.empty() && character.empty())
+        return fail("usage: prompt \"free-text brief\" | --character \"...\"  [--style \"name:0.7,name:0.3\"] [--palette ..] [--sheet turnaround|animation|roll-spin|all]\n"
+                    "       [--size 32|64|128|256] [--facing right] [--angles 0,45,..] [--actions idle,walk,..] [--llm [--model file.gguf]] [--out file]");
+    Brief b = heuristics(brief + " " + character);
+    if (!character.empty()) b.character = character;
+    else b.character = brief;
+
+    if (const auto s = a.str("style"); !s.empty()) {
+        std::string err;
+        auto st = parse_styles(s, err);
+        if (!err.empty()) return fail(err);
+        b.styles = st;
+        b.style_defaulted = false;
+    }
+    if (const auto v = a.str("palette"); !v.empty()) b.palette = v;
+    if (const auto v = a.str("sheet"); !v.empty()) {
+        if (v != "turnaround" && v != "animation" && v != "roll-spin" && v != "all") return fail("--sheet must be turnaround, animation, roll-spin or all");
+        b.sheet = v;
+    }
+    if (a.num("size", 0)) b.size = a.num("size", 64);
+    if (const auto v = a.str("actions"); !v.empty()) b.actions = split(v, ',');
+
+    std::string how = "offline heuristics (no model)";
+    if (a.opt.contains("llm")) {
+        const char* envm = std::getenv("SPRITE_BOT_MODEL");
+        const std::string model = a.str("model", envm ? envm : "");
+        if (model.empty() || !fs::exists(model)) std::cerr << "note: no model file found (--model or SPRITE_BOT_MODEL); using heuristics. See: sprite-bot weights\n";
+        else if (auto out = llm_expand(model, b.character); !out.empty()) {
+            b.character = out;
+            how = "local model " + fs::path(model).filename().string();
+        } else std::cerr << "note: the model produced no output (check llama-cli and SPRITE_BOT_LLM_CMD); using heuristics\n";
+    }
+
+    std::string angles;
+    for (const auto& s : split(a.str("angles", "0,45,90,135,180,225,270,315"), ',')) angles += (angles.empty() ? "" : ", ") + s;
+    const auto facing = a.str("facing", "right");
+    const auto text = build_prompt(b, facing, angles);
+
+    std::cerr << "assumptions: " << (b.style_defaulted ? "style defaulted to 16-bit arcade fighter; " : "") << "size " << b.size << " px, sheet " << b.sheet
+              << ", palette " << b.palette << ", character text via " << how << "\n";
+    if (const auto out = a.str("out"); !out.empty()) {
+        std::ofstream(out) << text;
+        std::cout << "wrote " << out << '\n';
+    } else {
+        std::cout << text;
+    }
+    return 0;
+}
+
+int cmd_styles(const Args&) {
+    int i = 1;
+    for (const auto& s : kStyles) {
+        std::string al;
+        for (auto x : s.aliases)
+            if (!x.empty()) al += (al.empty() ? "" : ", ") + std::string(x);
+        std::cout << std::format("{:>2}. {}\n    {}\n    aliases: {}\n", i++, s.name, s.desc, al);
+    }
+    std::cout << "\nBlend with weights: --style \"16-bit arcade fighter:0.7, cel-shaded anime action:0.3\" (or numbers: \"1:0.7,5:0.3\")\n";
+    return 0;
+}
+
+// ---------- weights: verify a GGUF file, or explain how to get one ----------
+int cmd_weights(const Args& a) {
+    const char* envm = std::getenv("SPRITE_BOT_MODEL");
+    const std::string path = !a.pos.empty() ? a.pos[0] : (envm ? envm : "");
+    if (path.empty()) {
+        std::cout << "No model path given. The offline model is optional; heuristics work without it.\n\n"
+                     "1. Build llama.cpp:   scripts/build_llama.sh   (provides the llama-cli binary)\n"
+                     "2. Get weights:       scripts/fetch_weights.sh [hf-repo] [file.gguf]   (small instruct GGUF, 0.5B-3B, q4)\n"
+                     "3. Point the tool at it:  export SPRITE_BOT_MODEL=$PWD/models/<file>.gguf\n"
+                     "4. Use it:            sprite-bot prompt \"storm brawler, anime, purple\" --llm\n\n"
+                     "Check the license on the model's Hugging Face page before commercial use.\n"
+                     "If your llama.cpp build uses different flags, set SPRITE_BOT_LLM_CMD (placeholders: {model}, {prompt_file}).\n";
+        return 0;
+    }
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return fail("model file not found: " + path);
+    std::ifstream f(path, std::ios::binary);
+    char magic[4] = {};
+    f.read(magic, 4);
+    const bool gguf = f.gcount() == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+    std::cout << std::format("{}\n  size: {:.1f} MB\n  format: {}\n", path, static_cast<double>(fs::file_size(path)) / 1e6, gguf ? "GGUF (valid header)" : "NOT a GGUF file");
+    const std::string cli = run_first_line("llama-cli --version");
+    std::cout << std::format("  llama-cli: {}\n", cli.empty() ? "not found on PATH (see scripts/build_llama.sh)" : cli);
+    return gguf ? 0 : 1;
+}
+
 int usage() {
     std::cout << "sprite-bot: sprite sheet, GLB and prompt toolkit (C++20)\n\n"
                  "  slice  <sheet.png> --cols N --rows N [--out DIR]\n"
                  "  pack   <f1.png> <f2.png> ... [--cols N] [--out sheet.png]\n"
                  "  atlas  <sheet.png> --cols N --rows N [--fps N] [--out file.json]\n"
                  "  glb    <model.glb>\n"
-                 "  prompt --ship \"...\" [--palette \"...\"] [--sheet ortho|roll|both] [--angles 0,45,...] [--out file]\n"
+                 "  prompt \"free-text brief\" [--style \"name:0.7,name:0.3\"] [--sheet ...] [--size N] [--llm] [--out file]   style-blended master prompt\n"
+                 "  styles                       list the 10 styles (blend them with weights)\n"
+                 "  weights [model.gguf]         verify offline model weights / how to get them\n"
                  "  rig    humanoid|dragon|image|video|cameras|2d\n"
                  "  doctor                       check Python/Blender/GPU against each tool's stated needs\n"
                  "  plan   [asset] [--engine godot|unity] [--emit pipeline.sh]   the whole process\n"
@@ -543,7 +807,7 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     const Args args = Args::parse(argc, argv);
     const std::map<std::string, std::function<int(const Args&)>> table{
-        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}, {"doctor", cmd_doctor}, {"plan", cmd_plan}, {"verify", cmd_verify}, {"bake", cmd_bake}};
+        {"slice", cmd_slice}, {"pack", cmd_pack}, {"atlas", cmd_atlas}, {"glb", cmd_glb}, {"prompt", cmd_prompt}, {"rig", cmd_rig}, {"styles", cmd_styles}, {"weights", cmd_weights}, {"doctor", cmd_doctor}, {"plan", cmd_plan}, {"verify", cmd_verify}, {"bake", cmd_bake}};
     if (auto it = table.find(cmd); it != table.end()) return it->second(args);
     if (cmd == "help" || cmd == "--help") return usage();
     return fail("unknown command '" + cmd + "' (try: sprite-bot help)");

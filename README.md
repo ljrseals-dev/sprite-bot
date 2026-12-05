@@ -28,3 +28,12 @@ Add a LICENSE before publishing.
 Asset types for `plan`: humanoid, dragon, image, video, cameras, 2d. The generated script does not run the third-party tools for you (their install and CLI steps are in their READMEs); it clones them, waits for your exported .glb, and runs the checks.
 Foot-slide checking is not implemented.
 Tools covered: UniRig, AssetFurnace, Make-It-Animatable, Mesh2Motion, mixamo-llm-mocap, FreeMoCap, Inochi2D. Check each tool's license (non-commercial weights in mixamo-llm-mocap's dependencies, AGPL for FreeMoCap).
+
+## Style-blended prompts and the offline model
+    sprite-bot styles                                   # 10 styles; blend with weights
+    sprite-bot prompt "storm brawler, anime and arcade fighter, purple and gold, 64px, animation"
+    sprite-bot prompt --character "original sky-pirate gunner" --style "hi-bit HD-2D:0.7, painted metroidvania:0.3" --sheet animation --actions idle,run,attack
+    sprite-bot prompt "interceptor with triple engines, roll spin sheet" --llm     # optional local model writes the character concept
+    sprite-bot weights [model.gguf]                      # verify GGUF header, or print how to get one
+Without a model, a built-in heuristic reads the brief (styles, sheet type, size, colors, actions) and prints its assumptions on stderr. With `--llm`, the character concept comes from a local GGUF model run through llama.cpp's `llama-cli`; weights are never bundled. `scripts/build_llama.sh` and `scripts/fetch_weights.sh` set it up; the default model names in the script need confirming on Hugging Face, and llama.cpp flags vary by version (override with `SPRITE_BOT_LLM_CMD`).
+The prompt asks for ORIGINAL characters in the chosen styles and tells the image model not to reproduce existing characters.
